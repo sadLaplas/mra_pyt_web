@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -197,7 +198,7 @@ for http_method in HTTP_METHODS:
     setattr(RequestHandler, "do_" + http_method, RequestHandler.handle_request)
 
 
-def create_server(address, path, test_mode=False, command=()):
+def create_server(address, path, test_mode=False, command=(), backend="file"):
     """Настроить сервер, файловое хранилище и очередь из одного работника.
 
     В обычном режиме сохранённые задания queued запускаются повторно.
@@ -211,6 +212,16 @@ def create_server(address, path, test_mode=False, command=()):
     server.task_pool = ThreadPoolExecutor(max_workers=1)
     server.read_data = lambda: http_store.open_store(path)
     server.write_data = lambda data: http_store.save_store(path, data)
+    if backend == "sqlite":
+        from .sqlite_store import connect_store, read_store, write_store
+
+        try:
+            engine = connect_store(path)
+        except Exception:
+            server.server_close()
+            raise
+        server.read_data = lambda: read_store(engine)
+        server.write_data = lambda data: write_store(engine, data)
     if not test_mode:
         for row in server.read_data()["message"]:
             if row[4] == "queued":
@@ -223,15 +234,22 @@ def main():
     """Запустить HTTP-сервер с параметрами командной строки."""
     parser = ArgumentParser(description="HTTP API, variant 6")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--database", default="data.json")
+    parser.add_argument("--database", default="data.sqlite")
+    parser.add_argument(
+        "--backend", choices=("file", "sqlite"),
+        help="Storage type (JSON for .json files, SQLite otherwise)",
+    )
     parser.add_argument("--test-mode", action="store_true")
     parser.add_argument(
         "--command", nargs="+", default=(sys.executable, "-m", "src.ean8")
     )
     args = parser.parse_args()
+    backend = args.backend or (
+        "file" if Path(args.database).suffix == ".json" else "sqlite"
+    )
     with create_server(
         ("127.0.0.1", args.port), args.database, args.test_mode,
-        args.command,
+        args.command, backend,
     ) as server:
         try:
             server.serve_forever()

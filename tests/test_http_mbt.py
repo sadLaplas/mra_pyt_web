@@ -23,13 +23,13 @@ FUTURE_TIMESTAMP = 4102444800
 class HTTPMachine(RuleBasedStateMachine):
     """Сравнивать HTTP API с эталонными словарями после случайных действий."""
 
-    def __init__(self):
+    def __init__(self, backend="file"):
         """Создать отдельное хранилище и сервер для одного сценария."""
         super().__init__()
         self.directory = TemporaryDirectory()
         self.server = create_server(
             ("127.0.0.1", 0), Path(self.directory.name) / "store",
-            test_mode=True,
+            test_mode=True, backend=backend,
         )
         self.thread = Thread(
             target=self.server.serve_forever,
@@ -186,16 +186,29 @@ class HTTPMachine(RuleBasedStateMachine):
         assert len(actual) == len(expected)
 
 
-def test_file():
-    """Запустить воспроизводимые сценарии Hypothesis для файлового API."""
+def run_backend(backend):
+    """Запустить одинаковые сценарии для выбранного хранилища."""
     run_state_machine_as_test(
-        HTTPMachine, settings=settings(
+        lambda: HTTPMachine(backend), settings=settings(
             max_examples=20, stateful_step_count=35, deadline=None,
             derandomize=True, database=None,
         ),
     )
 
 
+def test_file():
+    """Проверить HTTP API с JSON."""
+    run_backend("file")
+
+
+def test_sqlite():
+    """Проверить HTTP API с SQLite."""
+    run_backend("sqlite")
+
+
 def load_tests(loader, tests, pattern):
     """Подключить машину состояний к обнаружению тестов unittest."""
-    return unittest.TestSuite((unittest.FunctionTestCase(test_file),))
+    return unittest.TestSuite((
+        unittest.FunctionTestCase(test_file),
+        unittest.FunctionTestCase(test_sqlite),
+    ))

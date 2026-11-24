@@ -24,7 +24,7 @@ HTTP-клиент использует `requests.Session` для соедине�
 
 ### Этап 2. HTTP и файловое хранилище
 
-`./run.sh --database data.json`
+`./run.sh --backend file --database data.json`
 
 Скрипт запускает HTTP-сервер из папки проекта и передаёт ему аргументы.
 Если есть `.venv`, используется её Python с установленными зависимостями.
@@ -83,3 +83,19 @@ print(client.all_output(1))  # Опросить повторно до появл
 Покрытие ветвей сохраняется в `http_coverage_report.txt`.
 Тесты генератора отдельно запускаются командой
 `.venv/bin/python -m unittest discover -s tests -p test_ean8.py`.
+
+### Этап 3. SQLite и SQLAlchemy ORM
+
+```sh
+./run.sh --backend sqlite --database data.sqlite
+```
+
+При запуске создаются таблицы User, Message и Output. SQLite проверяет
+внешние ключи, а сервер сохраняет изменения в одной транзакции.
+HTTP-маршруты, формат записей и формула (6) общие для обоих хранилищ.
+По умолчанию используется `data.sqlite`. Путь с расширением `.json`
+выбирает файловый режим, если `--backend` не указан явно.
+
+`PYTHON=.venv/bin/python sh run_http_tests.sh` проверяет оба хранилища
+одной моделью Hypothesis, выполняет реальные задания и проверяет данные
+после повторного открытия. Отчёт включает покрытие SQLite ORM.

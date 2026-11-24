@@ -1,6 +1,12 @@
 [run]
 branch = True
-source = src.http_server,src.http_store,src.http_client,src.ean8,src.task_runner
+source =
+    src.http_server
+    src.http_store
+    src.http_client
+    src.ean8
+    src.task_runner
+    src.sqlite_store
 
 [report]
 show_missing = True

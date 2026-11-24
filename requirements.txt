@@ -3,3 +3,4 @@ coverage>=7.6,<8
 pycodestyle>=2.12,<3
 python-barcode[images]>=0.15,<1
 requests>=2.32,<3
+sqlalchemy>=2,<3

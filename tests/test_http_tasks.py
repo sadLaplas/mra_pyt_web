@@ -23,9 +23,9 @@ POLL_INTERVAL = 0.01
 
 
 @contextmanager
-def running_server(path):
+def running_server(path, backend):
     """Запустить сервер и клиент, освободить ресурсы после сценария."""
-    server = create_server(("127.0.0.1", 0), path)
+    server = create_server(("127.0.0.1", 0), path, backend=backend)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     port = server.server_address[1]
@@ -61,9 +61,11 @@ def verify_output(output, code, valid):
         assert output[4]
 
 
-def verify_persistence(path, expected):
+def verify_persistence(path, expected, backend):
     """Проверить сохранность таблиц после повторного открытия хранилища."""
-    reopened = create_server(("127.0.0.1", 0), path, test_mode=True)
+    reopened = create_server(
+        ("127.0.0.1", 0), path, test_mode=True, backend=backend
+    )
     try:
         actual = reopened.read_data()
         assert json.dumps(actual) == json.dumps(expected)
@@ -73,19 +75,19 @@ def verify_persistence(path, expected):
 
 
 @settings(max_examples=6, deadline=None)
-@given(valid=st.booleans())
-def check_async_task(valid):
+@given(valid=st.booleans(), backend=st.sampled_from(("file", "sqlite")))
+def check_async_task(valid, backend):
     """Проверить полный путь от HTTP-запроса до subprocess и записи Output."""
     with TemporaryDirectory() as directory:
         path = Path(directory) / "store"
-        with running_server(path) as (server, client):
+        with running_server(path, backend) as (server, client):
             client.make_user((1, int(time()), "web"))
             code = "9638507" if valid else "bad"
             data = json.dumps({"code": code})
             client.make_message((1, 0, data, 1, "new", 0))
             verify_output(wait_for_output(client), code, valid)
             persisted = server.read_data()
-        verify_persistence(path, persisted)
+        verify_persistence(path, persisted, backend)
 
 
 @given(delta=st.sampled_from((-1, 0, 1)), duplicate=st.booleans())
