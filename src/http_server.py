@@ -16,6 +16,7 @@ from time import time
 from urllib.parse import urlsplit
 
 from . import http_store
+from .task_events import EVENT_PATH, stream_events
 from .task_runner import run_task
 from .worker import database_lock
 
@@ -87,12 +88,18 @@ def make_record(server, data, table, body, key):
             (result[0], int(time()), "test", "done", "", result[0], 0)
         )
     server.write_data(data)
-    if table == "message" and server.worker_queue:
+    if table == "message":
+        schedule_message(server, result)
+    return result
+
+
+def schedule_message(server, result):
+    """Записать постановку в SQLite или запустить старый режим обработки."""
+    if server.worker_queue:
         logging.info("message=%s stage=waiting", result[0])
-    if table == "message" and not (server.test_mode or server.worker_queue):
+    elif not server.test_mode:
         server.generations[result[0]] = result
         server.task_pool.submit(complete_task, server, result)
-    return result
 
 
 def pop_record(server, data, table, body, key):
@@ -175,6 +182,8 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def handle_request(self):
         """Преобразовать результат или ожидаемую ошибку в JSON-ответ."""
+        if self.handle_events():
+            return
         try:
             status, result = self.execute_request()
         except LookupError as error:
@@ -185,6 +194,21 @@ class RequestHandler(BaseHTTPRequestHandler):
             status = HTTPStatus.INTERNAL_SERVER_ERROR
             result = {"error": str(error)}
         self.send_json(status, result)
+
+    def handle_events(self):
+        """Обработать SSE-маршрут только в режиме отдельной очереди."""
+        if not self.server.worker_queue or self.command != "GET":
+            return False
+        match = EVENT_PATH.fullmatch(urlsplit(self.path).path)
+        if match is None:
+            return False
+        status, error = validate_headers(self.command, self.headers)
+        if error:
+            self.send_json(status, {"error": error})
+        else:
+            key = int(match.group(1))
+            stream_events(self, key)
+        return True
 
     def send_json(self, status, result):
         """Отправить JSON в UTF-8 с длиной тела и указанным HTTP-статусом.
@@ -207,6 +231,28 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 for http_method in HTTP_METHODS:
     setattr(RequestHandler, "do_" + http_method, RequestHandler.handle_request)
+
+
+def configure_sqlite(server, path):
+    """Подключить SQLite и закрыть сокет при ошибке инициализации."""
+    from .sqlite_store import connect_store, read_store, write_store
+
+    try:
+        with server.store_lock():
+            engine = connect_store(path)
+    except Exception:
+        server.server_close()
+        raise
+    server.read_data = lambda: read_store(engine)
+    server.write_data = lambda data: write_store(engine, data)
+
+
+def resume_local_tasks(server):
+    """Вернуть ожидающие задания старого режима в пул потоков."""
+    for row in server.read_data()["message"]:
+        if row[4] == "queued":
+            server.generations[row[0]] = row
+            server.task_pool.submit(complete_task, server, row)
 
 
 def create_server(
@@ -233,21 +279,9 @@ def create_server(
     server.read_data = lambda: http_store.open_store(path)
     server.write_data = lambda data: http_store.save_store(path, data)
     if backend == "sqlite":
-        from .sqlite_store import connect_store, read_store, write_store
-
-        try:
-            with server.store_lock():
-                engine = connect_store(path)
-        except Exception:
-            server.server_close()
-            raise
-        server.read_data = lambda: read_store(engine)
-        server.write_data = lambda data: write_store(engine, data)
+        configure_sqlite(server, path)
     if not (test_mode or worker_queue):
-        for row in server.read_data()["message"]:
-            if row[4] == "queued":
-                server.generations[row[0]] = row
-                server.task_pool.submit(complete_task, server, row)
+        resume_local_tasks(server)
     return server
 
 
