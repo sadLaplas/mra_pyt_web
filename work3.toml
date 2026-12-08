@@ -1,0 +1,2 @@
+[worker]
+poll_interval = 1.0

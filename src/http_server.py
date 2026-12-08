@@ -2,9 +2,11 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +17,7 @@ from urllib.parse import urlsplit
 
 from . import http_store
 from .task_runner import run_task
+from .worker import database_lock
 
 
 MAX_REQUEST_SIZE = 1024 * 1024
@@ -76,14 +79,17 @@ def make_record(server, data, table, body, key):
     record = tuple(body)
     if table == "message":
         http_store.validate_record(record, http_store.MESSAGE_TYPES)
-        record = (*record[:4], "queued", int(time()))
+        stage = "waiting" if server.worker_queue else "queued"
+        record = (*record[:4], stage, int(time()))
     result = http_store.make_record(data, table, record)
     if table == "message" and server.test_mode:
         data["output"].append(
             (result[0], int(time()), "test", "done", "", result[0], 0)
         )
     server.write_data(data)
-    if table == "message" and not server.test_mode:
+    if table == "message" and server.worker_queue:
+        logging.info("message=%s stage=waiting", result[0])
+    if table == "message" and not (server.test_mode or server.worker_queue):
         server.generations[result[0]] = result
         server.task_pool.submit(complete_task, server, result)
     return result
@@ -91,7 +97,12 @@ def make_record(server, data, table, body, key):
 
 def pop_record(server, data, table, body, key):
     """Удалить запись и запретить публикацию её отложенного результата."""
-    result = http_store.pop_record(data, table, int(key))
+    key = int(key)
+    if server.worker_queue and table == "message" and any(
+        row[0] == key and row[4] == "executing" for row in data[table]
+    ):
+        raise ValueError("Cannot delete an executing task")
+    result = http_store.pop_record(data, table, key)
     if table == "message":
         server.generations.pop(result[0], None)
     server.write_data(data)
@@ -156,7 +167,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if error:
             return status, {"error": error}
         body = self.read_body()
-        with self.server.data_lock:
+        with self.server.data_lock, self.server.store_lock():
             result = dispatch(
                 self.server, self.command, urlsplit(self.path).path, body
             )
@@ -198,14 +209,23 @@ for http_method in HTTP_METHODS:
     setattr(RequestHandler, "do_" + http_method, RequestHandler.handle_request)
 
 
-def create_server(address, path, test_mode=False, command=(), backend="file"):
+def create_server(
+    address, path, test_mode=False, command=(), backend="file",
+    worker_queue=False,
+):
     """Настроить сервер, файловое хранилище и очередь из одного работника.
 
     В обычном режиме сохранённые задания queued запускаются повторно.
     Тестовый режим создаёт фиксированные результаты без вызова CLI.
     """
+    if worker_queue and (backend != "sqlite" or test_mode):
+        raise ValueError("Worker queue requires SQLite without test mode")
     server = ThreadingHTTPServer(address, RequestHandler)
     server.test_mode = test_mode
+    server.worker_queue = worker_queue
+    server.store_lock = lambda: database_lock(path) if worker_queue else (
+        nullcontext()
+    )
     server.command = command or (sys.executable, "-m", "src.ean8")
     server.generations = {}
     server.data_lock = RLock()
@@ -216,13 +236,14 @@ def create_server(address, path, test_mode=False, command=(), backend="file"):
         from .sqlite_store import connect_store, read_store, write_store
 
         try:
-            engine = connect_store(path)
+            with server.store_lock():
+                engine = connect_store(path)
         except Exception:
             server.server_close()
             raise
         server.read_data = lambda: read_store(engine)
         server.write_data = lambda data: write_store(engine, data)
-    if not test_mode:
+    if not (test_mode or worker_queue):
         for row in server.read_data()["message"]:
             if row[4] == "queued":
                 server.generations[row[0]] = row
@@ -240,16 +261,22 @@ def main():
         help="Storage type (JSON for .json files, SQLite otherwise)",
     )
     parser.add_argument("--test-mode", action="store_true")
+    parser.add_argument("--worker-queue", action="store_true")
     parser.add_argument(
         "--command", nargs="+", default=(sys.executable, "-m", "src.ean8")
     )
     args = parser.parse_args()
+    if args.worker_queue:
+        logging.basicConfig(
+            filename="journal.log", encoding="utf-8", level=logging.INFO,
+            format="%(asctime)s %(process)d %(levelname)s %(message)s",
+        )
     backend = args.backend or (
         "file" if Path(args.database).suffix == ".json" else "sqlite"
     )
     with create_server(
         ("127.0.0.1", args.port), args.database, args.test_mode,
-        args.command, backend,
+        args.command, backend, args.worker_queue,
     ) as server:
         try:
             server.serve_forever()
